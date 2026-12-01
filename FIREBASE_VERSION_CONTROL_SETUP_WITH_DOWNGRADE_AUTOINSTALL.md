@@ -32,6 +32,7 @@ Uses **Firebase Realtime Database** for update configuration and **GitHub Releas
 20. [Release management workflow](#20-release-management-workflow)
 21. [Implementation phases](#21-implementation-phases)
 22. [Final configuration checklist](#22-final-configuration-checklist)
+23. [Production hardenings & extras (required for reuse)](#23-production-hardenings--extras-required-for-reuse)
 
 ---
 
@@ -632,7 +633,9 @@ Dialog rules:
 | User confirmation | One tap on the system **Install** screen (cannot be skipped) | Standard store flow |
 | Rollback | Supported (higher `versionCode`) | Not supported via App Store |
 
-The same fields and code paths are used in **both** Production and Development.
+The same Firebase fields are used in **both** Production and Development.
+
+> **Recommended policy (see [Section 23.2](#232-in-app-auto-install-development-only)):** run the full in-app APK download/install path **only in Development**. In Production, open `androidUrl` with `url_launcher` (same hand-off style as iOS). This avoids Play-policy risk and the “stuck Installing…” class of bugs on store builds.
 
 ### What the app can and cannot control on Android
 
@@ -1068,23 +1071,254 @@ Also verify that **existing user data is preserved** after upgrades and rollback
 | Per-version developer description | Yes |
 | User-facing release notes | Separate `releaseNotes` field |
 | Mandatory / optional updates | Both supported |
-| Android install method | In-app: permission check, download with progress, system installer (no browser) |
+| Android install method | **Development:** in-app download + system installer. **Production:** open `androidUrl` externally (no in-app auto-install) |
 | iOS update method | Hand-off: open `iosUrl` (App Store / TestFlight / enterprise OTA) |
 | Firebase client write access | Disabled |
+| Incomplete Firebase config UX | Show dialog + clear error (do not fail silently) |
+| Re-prompt on `targetVersion` change | Yes (reset session “Later” dismissal) |
+| Legacy schema / string version entries | Parse safely (migration-friendly) |
+| Installer hand-off stuck UI | Timeout + reset phase to idle after launch |
 
 **Key distinction:** Firebase stores the user-facing `targetVersion`, `androidUrl` and `iosUrl`. Android's internal `versionCode` lives in the APK build configuration and must be managed independently.
+
+---
+
+## 23. Production hardenings & extras (required for reuse)
+
+These items were added after the base guide was implemented. **Copy them into every new project** — they fix real bugs and define the recommended Production vs Development install policy.
+
+### 23.1 Environment: dart-define + `.env` default
+
+Prefer build-time `APP_ENV`, but allow a `.env` default for local/`flutter run`.
+
+**Precedence**
+
+1. `--dart-define=APP_ENV=production|development` (wins for release builds)
+2. `.env` → `APP_ENV=development` (default for day-to-day runs)
+3. Fallback → `development`
+
+```env
+# .env
+APP_ENV=development
+FIREBASE_VERSION_CONTROL_PATH={APP_KEY}
+```
+
+```dart
+class AppEnvironment {
+  static const String _fromDefine = String.fromEnvironment('APP_ENV');
+
+  static String get environment {
+    final defined = _fromDefine.trim();
+    if (defined.isNotEmpty) return defined;
+    final fromEnv = /* read APP_ENV from dotenv */ '';
+    if (fromEnv.trim().isNotEmpty) return fromEnv.trim();
+    return 'development';
+  }
+
+  static bool get isProduction =>
+      environment.toLowerCase() == 'production';
+
+  static bool get isDevelopment => !isProduction;
+
+  /// In-app APK download + system installer is Development-only.
+  static bool get useInAppApkInstall => isDevelopment;
+
+  static String get firebaseEnvironment =>
+      isProduction ? 'Production' : 'Development';
+
+  static String firebasePath(String root) =>
+      '${root.trim()}/$firebaseEnvironment';
+}
+```
+
+> Production APKs **must** still be built with `--dart-define=APP_ENV=production` so they cannot accidentally read the Development node or enable in-app install.
+
+### 23.2 In-app auto-install: Development only
+
+| Environment | Android behaviour | iOS behaviour |
+|---|---|---|
+| **Development** | In-app Dio download → verify file → open system installer (`open_filex`) | Open `iosUrl` externally |
+| **Production** | Open `androidUrl` externally (`url_launcher`) — **no** in-app APK download/install | Open `iosUrl` externally |
+
+Rationale:
+
+- Self-updating APKs are intended for **sideloaded / internal** Development builds.
+- Production should hand off to the store / distribution URL (Play policy / simpler UX).
+- Gate the installer with `AppEnvironment.useInAppApkInstall` before calling the download path.
+
+```dart
+final useInAppAndroid = AppEnvironment.useInAppApkInstall &&
+    defaultTargetPlatform == TargetPlatform.android;
+
+if (!useInAppAndroid) {
+  await launchUrl(Uri.parse(release.platformUrl),
+      mode: LaunchMode.externalApplication);
+  return;
+}
+// else: permission → download → verify → OpenFilex.open(...)
+```
+
+Dialog CTA copy should reflect the mode (e.g. **Download & Install** in Development, **Update Now** in Production).
+
+### 23.3 Do not hide the dialog when Firebase config is incomplete
+
+**Bug:** changing only `targetVersion` (e.g. to `1.0.1`) without adding `versions.v1_0_1` made `isValid == false`, so the app set `isUpdateAvailable = false` and the user saw **nothing**.
+
+**Required behaviour**
+
+- If installed ≠ target → **show the dialog**.
+- If the matching version entry / platform URL is missing or invalid → show a clear error inside the dialog and **disable** the primary action until Firebase is fixed.
+- Validate Android URLs as real `https://…` links (placeholder strings like `dfdsfds` must fail validation).
+
+```dart
+final available = updateType != UpdateType.none;
+final incomplete = available && !config.isValid;
+
+state = state.copyWith(
+  isUpdateAvailable: available, // still show UI
+  error: incomplete
+      ? 'Update configuration is incomplete. Add versions.'
+          '${toFirebaseVersionKey(config.targetVersion)} with androidUrl/iosUrl.'
+      : null,
+);
+// Primary button: enabled only when config.isValid
+```
+
+**Firebase rule of thumb:** every `targetVersion` you set must have a sibling object:
+
+```json
+"targetVersion": "1.0.1",
+"versions": {
+  "v1_0_1": {
+    "androidUrl": "https://…/app-dev-v1.0.1.apk",
+    "iosUrl": "https://testflight.apple.com/join/…",
+    "description": "…"
+  }
+}
+```
+
+### 23.4 Re-prompt when `targetVersion` changes
+
+If the user tapped **Remind Me Later**, a later Firebase change to a **new** `targetVersion` must clear session dismissal and show the dialog again.
+
+```dart
+final targetChanged = previousTarget != null &&
+    previousTarget != config.targetVersion;
+
+final dismiss = (config.isMandatoryUpdate && available) || targetChanged
+    ? false
+    : state.isDismissedForSession;
+```
+
+### 23.5 Safe parsing (legacy + bad RTDB shapes)
+
+Firebase often still contains leftovers from older schemas. **Never crash the isolate** on parse.
+
+Support all of:
+
+| Shape | Handling |
+|---|---|
+| New object entry `{ androidUrl, iosUrl, description }` | Normal path |
+| Legacy flat node `{ version, url, isMandatoryUpdate, … }` | Map into `VersionControlConfig` + synthetic `versions` entry |
+| Legacy string entry `versions.v1_0_0: "https://…apk"` | Treat string as both `androidUrl` and `iosUrl` |
+| Unexpected types | Skip entry / log; do not throw |
+
+Wrap RTDB `onValue` and REST parse in `try/catch` and log failures.
+
+```dart
+Map<String, ReleaseInfo> parseVersionsMap(Object? raw) {
+  if (raw is! Map) return const {};
+  final out = <String, ReleaseInfo>{};
+  raw.forEach((key, value) {
+    final k = key.toString();
+    if (value is Map) {
+      out[k] = ReleaseInfo.fromJson(Map<String, dynamic>.from(value));
+    } else if (value is String && value.trim().isNotEmpty) {
+      final url = value.trim();
+      out[k] = ReleaseInfo(androidUrl: url, iosUrl: url);
+    }
+  });
+  return out;
+}
+```
+
+### 23.6 Stuck “Installing…” after APK download
+
+**Bug:** after a successful download, `OpenFilex.open` can hang or leave the UI on **Downloading / Installer Opened** forever while the system install sheet is (or isn’t) visible.
+
+**Required behaviour**
+
+1. After launching the system installer (or on timeout ~8s), set phase → `readyToInstall` then immediately back to **`idle`**.
+2. Primary button returns to **Download & Install** so the user can retry if they cancelled the system prompt.
+3. Ignore late Dio `onProgress` callbacks once the phase has left `downloading`.
+4. On app resume, only auto-continue when waiting for **install-unknown-apps** permission — do **not** restart a full download just because the installer activity paused the app.
+
+```dart
+try {
+  final result = await OpenFilex.open(
+    path,
+    type: 'application/vnd.android.package-archive',
+  ).timeout(const Duration(seconds: 8));
+  // handle result.type …
+} on TimeoutException {
+  // Installer may already be visible; unlock UI.
+}
+onPhase(InstallPhase.readyToInstall);
+onPhase(InstallPhase.idle);
+```
+
+### 23.7 Installed version source & tests
+
+- Prefer `PackageInfo.fromPlatform().version` at runtime.
+- Keep a compile-time fallback constant (e.g. `AppConstants.appVersion`) for tests / failures.
+- Skip `PackageInfo` / filesystem cleanup when `Platform.environment.containsKey('FLUTTER_TEST')` so widget tests do not hang on platform channels or pending timers.
+- Prefer `pump()` over `pumpAndSettle()` in version-control widget tests if a periodic REST poller exists.
+
+### 23.8 Optional: `.env` Firebase bootstrap + REST fallback
+
+If the project avoids shipping `google-services.json` as the only config source:
+
+- Initialize `Firebase.initializeApp(options: FirebaseOptions(...))` from `.env`.
+- Prefer RTDB `onValue` for live updates.
+- Fall back to REST `GET {databaseURL}/{path}.json` (with a slow poll) when native init fails.
+- Path must still be `{APP_KEY}/{Production|Development}`.
+
+### 23.9 Diagnostic logging (keep in debug builds)
+
+Log every remote snapshot so Console testing is obvious:
+
+```
+✅ [VersionControlService] RTDB update: target=1.0.1 mandatory=false versions=v1_0_0,v1_0_1
+ℹ️ [VersionControl] installed=1.0.0 target=1.0.1 type=UpdateType.upgrade valid=true incomplete=false key=v1_0_1
+```
+
+If `valid=false`, fix Firebase before expecting **Update** to enable.
+
+### 23.10 Extras checklist (add to every port)
+
+- [ ] `APP_ENV` in `.env` defaults to `development`; production builds pass `--dart-define=APP_ENV=production`
+- [ ] `useInAppApkInstall` is **true only for Development**
+- [ ] Incomplete `versions.<key>` / invalid URL still shows the dialog with an error
+- [ ] Changing `targetVersion` in Firebase re-shows the dialog (clears “Later”)
+- [ ] Legacy flat / string version entries parse without crashing
+- [ ] RTDB listener + REST parse are wrapped in `try/catch`
+- [ ] After installer hand-off (or timeout), UI phase returns to `idle`
+- [ ] Late download progress cannot leave the button stuck on “Downloading…”
+- [ ] Widget/unit tests skip `PackageInfo` / do not hang on timers
+- [ ] Debug logs print `target`, `valid`, and version keys on each remote update
 
 ---
 
 ### Quick-start checklist for a new project
 
 - [ ] Replace all `{PLACEHOLDERS}` in this file
-- [ ] Create Firebase project + Realtime Database; add `{APP_KEY}` JSON
+- [ ] Create Firebase project + Realtime Database; add `{APP_KEY}` JSON (`Production` + `Development`)
 - [ ] Apply read-only security rules
-- [ ] Add `firebase_core`, `firebase_database`, `package_info_plus`, `version`, `dio`, `path_provider`, `permission_handler`, `open_filex` (or `ota_update`), `url_launcher`
-- [ ] Add `AppEnvironment`, models, service, notifier, gate, dialog
+- [ ] Add `firebase_core`, `firebase_database`, `package_info_plus`, `dio`, `path_provider`, `permission_handler`, `open_filex`, `url_launcher` (+ `flutter_dotenv` if using `.env`)
+- [ ] Add `AppEnvironment` (dart-define + `.env` precedence, `useInAppApkInstall`)
+- [ ] Add models, service, notifier/gate/dialog **including Section 23 hardenings**
 - [ ] Android: add manifest permission, `FileProvider`, `file_paths.xml`
 - [ ] iOS: add `LSApplicationQueriesSchemes` to `Info.plist`; prepare App Store / TestFlight links
-- [ ] Wrap your home route in `VersionControlGate`
-- [ ] Build with `--dart-define=APP_ENV=...`
-- [ ] Run the full testing matrix before release
+- [ ] Wrap root UI in `VersionControlGate`
+- [ ] Build Development without define (or `APP_ENV=development`); Production with `--dart-define=APP_ENV=production`
+- [ ] Run the full testing matrix + Section 23.10 extras checklist before release
